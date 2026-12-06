@@ -13,7 +13,7 @@ send() { # send <eventId> [simulate]
 }
 rows() { $DB -c "SELECT event_id, count(*) AS rows FROM processed_orders WHERE event_id LIKE '$1%' GROUP BY 1 ORDER BY 1;"; }
 state() { $DB -c "SELECT event_id, status, attempt_count, last_error FROM events WHERE event_id LIKE '$1%' ORDER BY received_at;"; }
-history() { $DB -c "SELECT event_id, attempt_number AS n, worker_id, result, error FROM event_attempts WHERE event_id LIKE '$1%' ORDER BY event_id, attempt_number;"; }
+history() { $DB -c "SELECT event_id, attempt_number AS n, worker_id, to_char(started_at, 'HH24:MI:SS.MS') AS started, result, error FROM event_attempts WHERE event_id LIKE '$1%' ORDER BY event_id, attempt_number;"; }
 
 case "${1:-}" in
   duplicate)  # same eventId, 20 simultaneous deliveries -> 202 each, ONE processed_orders row
@@ -30,7 +30,9 @@ case "${1:-}" in
   crash)      # slow event; kill the worker holding it; the other worker recovers it after LEASE_MS
     id="crash-$RUN"; send "$id" "slow:20"; echo; sleep 3
     victim=$($DB -At -c "SELECT locked_by FROM events WHERE event_id='$id';")
-    echo "claimed by: $victim  ->  docker kill $victim"; docker compose kill "$victim"
+    [ -n "$victim" ] || { echo "event not claimed yet"; exit 1; }
+    container=$(docker compose ps -q "$victim")
+    echo "claimed by: $victim  ->  docker kill $container"; docker kill "$container"
     echo "waiting for lease to expire and the other worker to recover it..."; sleep 45
     state "$id"; history "$id"; rows "$id"
     echo "restarting killed worker"; docker compose start "$victim" ;;
@@ -42,7 +44,7 @@ case "${1:-}" in
     $DB -c "SELECT status, count(*) FROM events WHERE event_id LIKE 'burst-$RUN%' GROUP BY 1;"
     $DB -c "SELECT count(*) AS processed_rows, count(DISTINCT event_id) AS distinct_events FROM processed_orders WHERE event_id LIKE 'burst-$RUN%';" ;;
   retry)      # manual retry of a permanently failed event: scripts/demo.sh retry <eventId>
-    curl -s -X POST "$API/events/$2/retry"; echo ;;
+    curl -s -X POST "$API/events/$2/retry"; echo; sleep 45; state "$2"; history "$2" ;;
   counts)     $DB -c "SELECT (SELECT count(*) FROM events) AS events, (SELECT count(*) FROM processed_orders) AS processed_orders;" ;;
   *) echo "usage: $0 duplicate|temporary|permanent|parallel|crash|burst|retry <eventId>|counts"; exit 1 ;;
 esac
