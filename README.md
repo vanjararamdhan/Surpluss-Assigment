@@ -60,7 +60,8 @@ No Redis or job library: Postgres alone gives transactional claim + completion, 
    `ON CONFLICT DO NOTHING` in the same transaction that marks the event succeeded. A crash can't land between the two,
    and a recovered event that already has a row (tested explicitly) still ends with exactly one.
 3. **No two workers process one event at the same time** while the lease is healthy (`SKIP LOCKED` + lease + heartbeat).
-4. **A dead worker's event is recovered**, after at most `LEASE_MS`. Lease expiry uses the database clock (`now()`),
+4. **A dead worker's event is recovered** once its lease expires (at most `LEASE_MS` after the last heartbeat, plus
+   up to one `POLL_MS` for another worker to pick it up). Lease expiry uses the database clock (`now()`),
    so worker clock skew doesn't matter.
 5. **Stale workers can't corrupt state** (fencing on `locked_by` + `attempt_count`).
 6. **Retries are bounded**, including crash loops: an abandoned attempt counts against the budget, so a poison event
@@ -79,7 +80,17 @@ No Redis or job library: Postgres alone gives transactional claim + completion, 
 - **Unrecognised `simulate` values** (e.g. `"banana"`, `"slow:abc"`, negative numbers) are treated as `ok`.
 - **Validation:** `eventId`, `type`, `data` and `data.orderId` are required; anything else gets `400`.
 - A second delivery with the same `eventId` but a different payload is silently ignored (reported as `duplicate: true`).
-- `docker kill` mid-event delays that event by up to `LEASE_MS` (15s in compose) before another worker takes over.
+- `docker kill` mid-event delays that event by up to `LEASE_MS` + `POLL_MS` (about 15.5s in compose) before another
+  worker takes over. The recovered attempt starts immediately, without backoff.
+- **Deduplication is by `eventId` only.** Two different `eventId`s carrying the same `orderId` produce two
+  `processed_orders` rows (`order_id` is not unique).
+- **A database error while completing** (e.g. a dropped connection during `complete`) is recorded as a failed attempt
+  and uses up retry budget, the same as a business failure.
+- **No query timeouts.** A hung database connection can block one worker slot indefinitely; the event itself is still
+  recovered by another worker when the lease expires.
+- **Postgres is a single point of failure.** If it is down, `POST /webhooks` returns `500` and the sender must retry.
+  Nothing that got a `202` is lost, because `202` is only sent after the insert commits.
+- No retention: `events` and `event_attempts` grow forever.
 - The retry endpoint and UI have no authentication (out of scope). The UI shows the latest 300 events, no pagination.
 - `SIGTERM` stops claiming and waits for in-flight events; a very long event can outlast Docker's stop timeout and is
   then recovered through the lease like a crash.
@@ -111,6 +122,9 @@ cd backend && npm install
 TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/webhooks_test npm test
 ```
 
+That URL is also the default, so plain `npm test` works too (including from PowerShell). Port 5432 must not be taken
+by a local Postgres.
+
 `backend/test/reliability.spec.ts` covers: 100 simultaneous duplicate deliveries; 200 events over 4 concurrent workers
 (each processed exactly once); retry + backoff + permanent failure + manual retry (attempt numbers keep growing);
 slow event longer than the lease; crash recovery (including a row already written before the crash); stale-worker
@@ -118,7 +132,8 @@ fencing; and a poison event that exhausts its budget.
 
 ## Demo scenarios
 
-Run against a running stack (`scripts/demo.sh` uses `docker compose exec` to query Postgres):
+Run from the repo root against a running stack. The script needs bash (Git Bash or WSL on Windows) and uses
+`docker compose exec` to query Postgres. Real output from a run is in [DEMO.md](DEMO.md).
 
 | Scenario | Command | Expected |
 |---|---|---|
@@ -126,14 +141,14 @@ Run against a running stack (`scripts/demo.sh` uses `docker compose exec` to que
 | Temporary failure | `scripts/demo.sh temporary` | attempts 1-2 failed, 3 succeeded |
 | Permanent failure | `scripts/demo.sh permanent` | stops at 5 attempts, status `failed` |
 | Parallel processing | `scripts/demo.sh parallel` | both workers show running events at once |
-| Worker crash | `scripts/demo.sh crash` | killed worker's attempt `abandoned`, other worker succeeds, one row |
+| Worker crash | `scripts/demo.sh crash` | `docker kill` on the worker holding the event; its attempt `abandoned`, other worker succeeds, one row |
 | Burst of 500 | `scripts/demo.sh burst` | all 500 `succeeded`, 500 distinct rows |
-| Manual retry | `scripts/demo.sh retry <eventId>` | fresh budget, attempt numbers continue |
+| Manual retry | `scripts/demo.sh retry <eventId>` | fresh budget of 5, attempt numbers continue (6-10) |
 
 Or by hand:
 
 ```bash
 curl -i -X POST localhost:3001/webhooks -H 'content-type: application/json' \
   -d '{"eventId":"evt_123","type":"order.created","data":{"orderId":"ORD-1001","customerId":"CUS-42","simulate":"fail_then_succeed:2"}}'
-docker compose kill worker-1      # the same as docker kill on that worker container
+docker kill $(docker compose ps -q worker-1)      # hard-kill that worker container
 ```
