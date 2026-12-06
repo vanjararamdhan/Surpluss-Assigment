@@ -1,0 +1,63 @@
+# One command: docker compose up --build
+# API :3001, UI :3000, Postgres :5432, plus two independent worker containers.
+x-backend-env: &backend-env
+  DATABASE_URL: postgres://postgres:postgres@db:5432/webhooks
+  MAX_ATTEMPTS: "5"          # attempts per retry budget
+  BACKOFF_BASE_MS: "1000"    # retry delay: base * 2^(n-1), capped, with jitter
+  BACKOFF_MAX_MS: "30000"
+  LEASE_MS: "15000"          # a crashed worker's event is recoverable after this long
+  WORKER_CONCURRENCY: "4"    # events processed in parallel per worker container
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: webhooks
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d webhooks"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  api:
+    build: ./backend
+    command: ["node", "dist/main.js"]
+    environment:
+      <<: *backend-env
+      PORT: "3001"
+    ports: ["3001:3001"]
+    depends_on:
+      db: { condition: service_healthy }
+
+  worker-1:
+    build: ./backend
+    command: ["node", "dist/worker-main.js"]
+    environment:
+      <<: *backend-env
+      WORKER_ID: worker-1
+    depends_on:
+      db: { condition: service_healthy }
+
+  worker-2:
+    build: ./backend
+    command: ["node", "dist/worker-main.js"]
+    environment:
+      <<: *backend-env
+      WORKER_ID: worker-2
+    depends_on:
+      db: { condition: service_healthy }
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:3001
+    ports: ["3000:3000"]
+    depends_on: [api]
+
+volumes:
+  pgdata:
